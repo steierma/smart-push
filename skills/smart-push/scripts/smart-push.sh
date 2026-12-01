@@ -17,6 +17,32 @@ MODEL_OVERRIDE="${SMART_PUSH_MODEL:-}"
 SCOPE_HINT=""
 METRICS_JSON="${SMART_PUSH_METRICS_JSON:-}"
 MAX_DIFF_CHARS="${SMART_PUSH_MAX_DIFF_CHARS:-12000}"
+CONFIG_DIR="${SMART_PUSH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/smart-push}"
+
+load_saved_model() {
+  local provider="$1"
+  local cfg_file="${CONFIG_DIR}/${provider}.model"
+  if [[ -r "$cfg_file" ]]; then
+    python3 - "$cfg_file" <<'PY' || true
+import sys
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    for line in f:
+        val = line.strip()
+        if val:
+            print(val)
+            break
+PY
+  fi
+}
+
+save_default_model() {
+  local provider="$1"
+  local model="$2"
+  local cfg_file="${CONFIG_DIR}/${provider}.model"
+  if mkdir -p "$CONFIG_DIR" 2>/dev/null; then
+    printf '%s\n' "$model" > "$cfg_file" 2>/dev/null || true
+  fi
+}
 
 usage() {
   cat <<'EOF'
@@ -439,33 +465,328 @@ PY
   parse_provider_json "$resp"
 }
 
+agy_model_has_effort_suffix() {
+  [[ "$1" =~ -(low|medium|high|xhigh|max)$ ]]
+}
+
+is_agy_model_error() {
+  local msg_lc="${1,,}"
+  [[ "$msg_lc" == *"invalid model selection"* \
+    || "$msg_lc" == *"not recognized as a known model"* \
+    || "$msg_lc" == *"unknown model"* \
+    || "$msg_lc" == *"unsupported model"* \
+    || "$msg_lc" == *"--effort is not supported"* \
+    || "$msg_lc" =~ model[[:space:]]+.*[[:space:]]+(not[[:space:]]+found|unavailable) ]]
+}
+
+is_agy_effort_error() {
+  local msg_lc="${1,,}"
+  [[ "$msg_lc" == *"--effort is not supported"* \
+    || "$msg_lc" == *"invalid effort"* \
+    || "$msg_lc" == *"unsupported effort"* ]]
+}
+
+fetch_agy_models() {
+  local raw
+  raw="$(agy models 2>/dev/null || true)"
+  python3 - "$raw" <<'PY'
+import re, sys
+
+raw = sys.argv[1]
+ansi_re = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+skip_prefixes = ("available", "fetching", "usage:", "error:", "---")
+
+seen = set()
+for line in raw.splitlines():
+    line = ansi_re.sub("", line)
+    if "\r" in line:
+        line = line.split("\r")[-1]
+    line = line.strip()
+    if not line or line.lower().startswith(skip_prefixes):
+        continue
+    parts = line.split(None, 1)
+    model_id = parts[0]
+    if not id_re.match(model_id):
+        continue
+    display = parts[1].strip() if len(parts) > 1 else model_id
+    if model_id not in seen:
+        seen.add(model_id)
+        print(f"{model_id}\t{display}")
+PY
+}
+
+recommend_agy_model_index() {
+  local failed_model="$1"
+  python3 -c '
+import sys
+
+failed = sys.argv[1].strip()
+models = [ln.strip() for ln in sys.stdin if ln.strip()]
+if not models:
+    print(1)
+    sys.exit(0)
+
+def score(m: str) -> int:
+    ml = m.lower()
+    is_low = ml.endswith("-low")
+    if "flash-lite" in ml and is_low:
+        return 0
+    if "flash-lite" in ml:
+        return 1
+    if "flash" in ml and is_low:
+        return 2
+    if "flash" in ml:
+        return 3
+    if ("haiku" in ml or "mini" in ml) and is_low:
+        return 4
+    if "haiku" in ml or "mini" in ml:
+        return 5
+    if "gemini" in ml and is_low:
+        return 6
+    if is_low:
+        return 7
+    return 8
+
+candidates = [(score(m), i + 1, m) for i, m in enumerate(models) if m != failed]
+if not candidates:
+    candidates = [(score(m), i + 1, m) for i, m in enumerate(models)]
+candidates.sort(key=lambda item: (item[0], item[1]))
+print(candidates[0][1])
+' "$failed_model"
+}
+
+run_agy_once() {
+  local model="$1"
+  local full_prompt="$2"
+  local use_effort="$3"
+
+  local err_file
+  err_file="$(mktemp)"
+  local args=(-p "$full_prompt" --model "$model")
+  if [[ "$use_effort" -eq 1 ]]; then
+    args+=(--effort low)
+  fi
+  args+=(--disable-slash-commands --output-format json)
+
+  local rc=0
+  local stdout_out=""
+  if stdout_out="$(agy "${args[@]}" 2>"$err_file")"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  local stderr_out=""
+  stderr_out="$(cat "$err_file")"
+  rm -f "$err_file"
+
+  AGY_LAST_RC="$rc"
+  AGY_LAST_JSON_OUT="$stdout_out"
+  AGY_LAST_ERR=""
+  AGY_LAST_PARSED=""
+
+  local eval_out
+  eval_out="$(python3 - "$stdout_out" "$stderr_out" "$model" "$rc" <<'PY'
+import json, shlex, sys
+
+stdout_out, stderr_out, model, rc_str = sys.argv[1:5]
+rc = int(rc_str)
+
+lines = [ln.strip() for ln in stdout_out.splitlines() if ln.strip().startswith("{")]
+data = None
+if lines:
+    try:
+        data = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        data = None
+
+json_err = ""
+status = ""
+resp = ""
+usage = {}
+if isinstance(data, dict):
+    status = str(data.get("status", ""))
+    json_err = str(data.get("error", "") or "").strip()
+    resp = str(data.get("response", "") or "").strip()
+    if isinstance(data.get("usage"), dict):
+        usage = data["usage"]
+
+err_parts = []
+if stderr_out.strip():
+    err_parts.append(stderr_out.strip())
+if json_err and json_err not in stderr_out:
+    err_parts.append(json_err)
+combined_err = "\n".join(err_parts).strip()
+
+ok = (rc == 0 and isinstance(data, dict) and status != "ERROR" and not json_err and bool(resp))
+parsed = ""
+if ok:
+    parsed = json.dumps({
+        "msg": resp,
+        "model": model,
+        "input_tokens": usage.get("input_tokens", 0),
+        "cache_read_tokens": usage.get("cache_read_tokens", 0),
+        "output_tokens": usage.get("output_tokens", 0),
+    })
+
+print(f"ok={1 if ok else 0}")
+print(f"AGY_LAST_ERR={shlex.quote(combined_err)}")
+print(f"AGY_LAST_PARSED={shlex.quote(parsed)}")
+PY
+)"
+  local ok=0
+  eval "$eval_out"
+  [[ "$ok" -eq 1 ]]
+}
+
 call_agy_cli() {
-  local model="${MODEL_OVERRIDE:-gemini-3.8-flash-low}"
+  local model=""
+  if [[ -n "$MODEL_OVERRIDE" ]]; then
+    model="$MODEL_OVERRIDE"
+  else
+    local saved_model=""
+    saved_model="$(load_saved_model agy)"
+    model="${saved_model:-gemini-3.8-flash-low}"
+  fi
+
   local full_prompt="${SYSTEM_PROMPT}
 CRITICAL: Do NOT call any tools or shell commands. Everything you need is below. Reply immediately in 1 turn with ONLY the commit message line.
 
 ${USER_PAYLOAD}"
-  local json_out
-  json_out="$(agy -p "$full_prompt" --model "$model" --effort low --disable-slash-commands --output-format json)"
-  local parsed
-  parsed="$(python3 - "$json_out" "$model" <<'PY'
-import json, sys
-raw, model = sys.argv[1], sys.argv[2]
-# Locate final JSON line in case spinner characters preceded stdout
-lines = [ln.strip() for ln in raw.splitlines() if ln.strip().startswith("{")]
-data = json.loads(lines[-1])
-usage = data.get("usage", {})
-print(json.dumps({
-    "msg": data.get("response", "").strip(),
-    "model": model,
-    "input_tokens": usage.get("input_tokens", 0),
-    "cache_read_tokens": usage.get("cache_read_tokens", 0),
-    "output_tokens": usage.get("output_tokens", 0),
-}))
-PY
-)"
-  USED_PROVIDER="agy"
-  parse_provider_json "$parsed"
+
+  local -a model_ids=()
+  local -a model_labels=()
+  local models_loaded=0
+  local chosen_via_recovery=0
+  local auto_fallback_tried=0
+  local attempt=0
+  local max_attempts=5
+
+  while [[ "$attempt" -lt "$max_attempts" ]]; do
+    attempt=$((attempt + 1))
+    local use_effort=1
+    if agy_model_has_effort_suffix "$model"; then
+      use_effort=0
+    fi
+
+    local succeeded=0
+    if run_agy_once "$model" "$full_prompt" "$use_effort"; then
+      succeeded=1
+    elif [[ "$use_effort" -eq 1 ]] && is_agy_effort_error "$AGY_LAST_ERR"; then
+      if run_agy_once "$model" "$full_prompt" 0; then
+        succeeded=1
+      fi
+    fi
+
+    if [[ "$succeeded" -eq 1 ]]; then
+      if [[ "$chosen_via_recovery" -eq 1 && -z "$MODEL_OVERRIDE" ]]; then
+        save_default_model agy "$model"
+        echo "[smart-push] Saved '${model}' as default agy model (${CONFIG_DIR}/agy.model)." >&2
+      fi
+      USED_PROVIDER="agy"
+      parse_provider_json "$AGY_LAST_PARSED"
+      return 0
+    fi
+
+    if ! is_agy_model_error "$AGY_LAST_ERR"; then
+      echo "[smart-push] Error calling agy CLI: ${AGY_LAST_ERR}" >&2
+      exit 1
+    fi
+
+    if [[ "$models_loaded" -eq 0 ]]; then
+      local models_tsv=""
+      models_tsv="$(fetch_agy_models)"
+      local mid mlabel
+      while IFS=$'\t' read -r mid mlabel; do
+        [[ -z "$mid" ]] && continue
+        model_ids+=("$mid")
+        model_labels+=("${mlabel:-$mid}")
+      done <<< "$models_tsv"
+      models_loaded=1
+    fi
+
+    local count="${#model_ids[@]}"
+    if [[ "$count" -eq 0 ]]; then
+      echo "[smart-push] Error calling agy CLI: ${AGY_LAST_ERR}" >&2
+      echo "[smart-push] Could not retrieve available models from 'agy models'." >&2
+      exit 1
+    fi
+
+    local rec_idx
+    rec_idx="$(printf '%s\n' "${model_ids[@]}" | recommend_agy_model_index "$model")"
+
+    if [[ "$AUTO_CONFIRM" -eq 1 ]]; then
+      if [[ -n "$MODEL_OVERRIDE" ]]; then
+        echo "[smart-push] Error: agy model '${model}' is invalid: ${AGY_LAST_ERR%%$'\n'*}" >&2
+        echo "[smart-push] Available agy models:" >&2
+        local i
+        for ((i = 0; i < count; i++)); do
+          printf "  %-32s %s\n" "${model_ids[$i]}" "${model_labels[$i]}" >&2
+        done
+        exit 1
+      fi
+      if [[ "$auto_fallback_tried" -eq 1 ]]; then
+        echo "[smart-push] Error calling agy CLI: ${AGY_LAST_ERR}" >&2
+        exit 1
+      fi
+      local fallback_model="${model_ids[$((rec_idx - 1))]}"
+      echo "[smart-push] Model '${model}' unavailable for 'agy'; auto-selecting '${fallback_model}'." >&2
+      model="$fallback_model"
+      chosen_via_recovery=1
+      auto_fallback_tried=1
+      continue
+    fi
+
+    local first_err_line="${AGY_LAST_ERR%%$'\n'*}"
+    echo "[smart-push] ${first_err_line}" >&2
+    echo "[smart-push] Available agy models:" >&2
+    local i marker
+    for ((i = 0; i < count; i++)); do
+      marker=""
+      if [[ $((i + 1)) -eq "$rec_idx" ]]; then
+        marker=" [recommended]"
+      fi
+      printf "  %2d) %-32s %s%s\n" "$((i + 1))" "${model_ids[$i]}" "${model_labels[$i]}" "$marker" >&2
+    done
+
+    local selected_model=""
+    while [[ -z "$selected_model" ]]; do
+      printf "Select model [1-%d, Enter=%d, q=cancel]: " "$count" "$rec_idx" >&2
+      local choice=""
+      if ! read -r choice; then
+        echo "" >&2
+        echo "[smart-push] Aborted (no input)." >&2
+        exit 1
+      fi
+      choice="${choice#"${choice%%[![:space:]]*}"}"
+      choice="${choice%"${choice##*[![:space:]]}"}"
+      if [[ -z "$choice" ]]; then
+        selected_model="${model_ids[$((rec_idx - 1))]}"
+      elif [[ "$choice" =~ ^(q|Q|quit|cancel)$ ]]; then
+        echo "[smart-push] Aborted." >&2
+        exit 1
+      elif [[ "$choice" =~ ^[0-9]+$ ]] && [[ "$choice" -ge 1 && "$choice" -le "$count" ]]; then
+        selected_model="${model_ids[$((choice - 1))]}"
+      else
+        local j
+        for ((j = 0; j < count; j++)); do
+          if [[ "${model_ids[$j]}" == "$choice" ]]; then
+            selected_model="$choice"
+            break
+          fi
+        done
+      fi
+      if [[ -z "$selected_model" ]]; then
+        echo "[smart-push] Invalid selection '${choice}'. Enter 1-${count}, a model ID, or 'q'." >&2
+      fi
+    done
+
+    model="$selected_model"
+    chosen_via_recovery=1
+  done
+
+  echo "[smart-push] Error: exceeded maximum agy model selection attempts." >&2
+  exit 1
 }
 
 call_claude_cli() {

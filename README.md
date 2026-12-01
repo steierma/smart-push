@@ -112,7 +112,7 @@ git smart-push --all-subrepos
 | 2 | `openai-api` | `$OPENAI_API_KEY` (supports `$OPENAI_BASE_URL`) | `gpt-4o-mini` |
 | 3 | `anthropic-api` | `$ANTHROPIC_API_KEY` | `claude-3-5-haiku-latest` |
 | 4 | `openrouter-api` | `$OPENROUTER_API_KEY` | `google/gemini-2.5-flash-lite` |
-| 5 | `agy` | `agy` CLI in `$PATH` | `gemini-3.8-flash-low` |
+| 5 | `agy` | `agy` CLI in `$PATH` | `gemini-3.8-flash-low` *(on model error, queries `agy models` for interactive picker / `--yes` auto-fallback & saves choice to `~/.config/smart-push/agy.model`)* |
 | 6 | `claude` | `claude` CLI in `$PATH` | `haiku` |
 | 7 | `gemini-cli` | `gemini` CLI in `$PATH` | `gemini-2.5-flash` |
 | 8 | `codex` | `codex` CLI in `$PATH` | `codex-mini` |

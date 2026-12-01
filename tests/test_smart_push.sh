@@ -285,4 +285,162 @@ SMART_PUSH_MOCK_MSG="chore: update root file" "$SMART_PUSH" --yes --dir "$T8" --
 [[ -z "$(git -C "$T8" ls-files ignored-sub)" ]] || fail "T8: ignored-sub should not be tracked"
 pass "Skips gitignored nested repos in exclude pathspecs during auto-staging"
 
+# Test 9: agy CLI model & --effort error recovery, interactive picker, persistence, and --yes fallback
+AGY_BIN="${TMP_BASE}/agy-only-bin"
+mkdir -p "$AGY_BIN"
+for cmd in env bash dirname basename python3 git grep mktemp rm cat mkdir; do
+  resolved="$(command -v "$cmd")"
+  ln -s "$resolved" "${AGY_BIN}/${cmd}"
+done
+
+cat > "${AGY_BIN}/agy" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${1:-}" == "models" ]]; then
+  if [[ -n "${AGY_MODELS_LOG:-}" ]]; then
+    echo "models" >> "$AGY_MODELS_LOG"
+  fi
+  printf '\r⠋ Fetching available models...\n' >&2
+  printf 'gemini-4-neon-high\tGemini 4 Neon (High)\n'
+  printf 'gemini-4-carbon-low\tGemini 4 Carbon (Low)\n'
+  printf 'claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n'
+  exit 0
+fi
+
+model=""
+effort=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -p|--prompt|--model|--effort|--output-format)
+      case "$1" in
+        --model) model="${2:-}" ;;
+        --effort) effort="${2:-}" ;;
+      esac
+      shift 2
+      ;;
+    --disable-slash-commands)
+      shift
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+if [[ -n "${AGY_LOG:-}" ]]; then
+  echo "model=${model:-<none>} effort=${effort:-<none>}" >> "$AGY_LOG"
+fi
+
+if [[ -n "${AGY_HARD_ERROR:-}" ]]; then
+  echo "${AGY_HARD_ERROR}" >&2
+  exit 1
+fi
+
+if [[ -n "${AGY_REJECT_EFFORT_MODEL:-}" && "$model" == "${AGY_REJECT_EFFORT_MODEL}" && -n "$effort" ]]; then
+  err="invalid model selection (--model \"${model}\" --effort \"${effort}\"): --effort is not supported for model \"${model}\""
+  echo "error: ${err}" >&2
+  python3 - "$err" <<'PY'
+import json, sys
+print(json.dumps({"conversation_id": "", "status": "ERROR", "response": "", "error": sys.argv[1], "finished_reason": "error"}))
+PY
+  exit 1
+fi
+
+if [[ "$model" == "gemini-3.8-flash-low" || "$model" == "totally-wrong" ]]; then
+  err="invalid model selection (--model \"${model}\" --effort \"${effort}\"): model ${model} is not recognized as a known model or custom model in settings"
+  echo "error: ${err}" >&2
+  python3 - "$err" <<'PY'
+import json, sys
+print(json.dumps({"conversation_id": "", "status": "ERROR", "response": "", "error": sys.argv[1], "finished_reason": "error"}))
+PY
+  exit 1
+fi
+
+python3 - "${AGY_MOCK_MSG:-feat(agy): generate commit via agy cli}" <<'PY'
+import json, sys
+print(json.dumps({
+    "conversation_id": "test",
+    "status": "SUCCESS",
+    "response": sys.argv[1],
+    "usage": {"input_tokens": 100, "cache_read_tokens": 0, "output_tokens": 10},
+}))
+PY
+EOF
+chmod +x "${AGY_BIN}/agy"
+
+T9="${TMP_BASE}/t9"
+setup_fixture_repo "$T9"
+
+# 9a: Model without effort suffix fails with --effort is not supported -> retries without --effort and succeeds
+echo "a" > "${T9}/a.txt"
+AGY_LOG="${T9}/agy-9a.log" AGY_REJECT_EFFORT_MODEL="my-custom-model" SMART_PUSH_CONFIG_DIR="${T9}/cfg-9a" PATH="$AGY_BIN" \
+  "$SMART_PUSH" --yes --dir "$T9" --provider agy --model my-custom-model --metrics-json "${T9}/metrics-9a.json" >/dev/null 2>&1
+[[ "$(git -C "$T9" log -1 --pretty=%s)" == "feat(agy): generate commit via agy cli" ]] || fail "9a: commit mismatch"
+[[ "$(sed -n '1p' "${T9}/agy-9a.log")" == "model=my-custom-model effort=low" ]] || fail "9a: expected 1st call with effort=low"
+[[ "$(sed -n '2p' "${T9}/agy-9a.log")" == "model=my-custom-model effort=<none>" ]] || fail "9a: expected 2nd call without --effort"
+
+# 9b: Model with effort suffix (-low) skips --effort on first call
+echo "b" > "${T9}/b.txt"
+AGY_LOG="${T9}/agy-9b.log" SMART_PUSH_CONFIG_DIR="${T9}/cfg-9b" PATH="$AGY_BIN" \
+  "$SMART_PUSH" --yes --dir "$T9" --provider agy --model gemini-4-carbon-low --dry-run >/dev/null 2>&1
+[[ "$(wc -l < "${T9}/agy-9b.log")" -eq 1 ]] || fail "9b: expected exactly 1 agy call"
+[[ "$(cat "${T9}/agy-9b.log")" == "model=gemini-4-carbon-low effort=<none>" ]] || fail "9b: expected effort=<none>"
+
+# 9c: Interactive mode (no --yes, --dry-run): pipes '2\n' -> selects gemini-4-carbon-low, persists it, and reuses on 2nd run
+echo "c" > "${T9}/c.txt"
+printf '2\n' | env -u GEMINI_API_KEY -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u OPENROUTER_API_KEY \
+  AGY_LOG="${T9}/agy-9c-1.log" SMART_PUSH_CONFIG_DIR="${T9}/cfg-9c" PATH="$AGY_BIN" \
+  "$SMART_PUSH" --dir "$T9" --provider agy --dry-run --metrics-json "${T9}/metrics-9c.json" >/dev/null 2>"${T9}/stderr-9c.log"
+python3 - "${T9}/metrics-9c.json" <<'PY' || fail "9c: metrics mismatch"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["provider"] == "agy", d
+assert d["model"] == "gemini-4-carbon-low", d
+PY
+[[ -f "${T9}/cfg-9c/agy.model" && "$(cat "${T9}/cfg-9c/agy.model")" == "gemini-4-carbon-low" ]] || fail "9c: expected saved agy.model"
+
+AGY_LOG="${T9}/agy-9c-2.log" AGY_MODELS_LOG="${T9}/models-9c-2.log" SMART_PUSH_CONFIG_DIR="${T9}/cfg-9c" PATH="$AGY_BIN" \
+  "$SMART_PUSH" --dir "$T9" --provider agy --dry-run </dev/null >/dev/null 2>&1
+[[ ! -f "${T9}/models-9c-2.log" ]] || fail "9c: expected saved model to be used without calling agy models"
+[[ "$(cat "${T9}/agy-9c-2.log")" == "model=gemini-4-carbon-low effort=<none>" ]] || fail "9c: expected 2nd run to use saved model"
+
+# 9d: Interactive mode with Enter selects recommended model (gemini-4-carbon-low), and 'q' aborts cleanly
+printf '\n' | AGY_LOG="${T9}/agy-9d-enter.log" SMART_PUSH_CONFIG_DIR="${T9}/cfg-9d-enter" PATH="$AGY_BIN" \
+  "$SMART_PUSH" --dir "$T9" --provider agy --dry-run --metrics-json "${T9}/metrics-9d.json" >/dev/null 2>&1
+python3 - "${T9}/metrics-9d.json" <<'PY' || fail "9d: expected Enter to select recommended gemini-4-carbon-low"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["model"] == "gemini-4-carbon-low", d
+PY
+if printf 'q\n' | SMART_PUSH_CONFIG_DIR="${T9}/cfg-9d-quit" PATH="$AGY_BIN" \
+  "$SMART_PUSH" --dir "$T9" --provider agy --dry-run >/dev/null 2>&1; then
+  fail "9d: expected 'q' to abort with non-zero exit"
+fi
+
+# 9e: Non-interactive (--yes) when default fails (no --model override): auto-selects recommended model & saves it
+AGY_LOG="${T9}/agy-9e.log" SMART_PUSH_CONFIG_DIR="${T9}/cfg-9e" PATH="$AGY_BIN" \
+  "$SMART_PUSH" --yes --dir "$T9" --provider agy --dry-run --metrics-json "${T9}/metrics-9e.json" >/dev/null 2>&1
+python3 - "${T9}/metrics-9e.json" <<'PY' || fail "9e: expected auto-selected gemini-4-carbon-low"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["model"] == "gemini-4-carbon-low", d
+PY
+[[ -f "${T9}/cfg-9e/agy.model" && "$(cat "${T9}/cfg-9e/agy.model")" == "gemini-4-carbon-low" ]] || fail "9e: expected saved agy.model"
+
+# 9f: Non-interactive (--yes) with explicit invalid --model totally-wrong: exits non-zero & lists available models
+if SMART_PUSH_CONFIG_DIR="${T9}/cfg-9f" PATH="$AGY_BIN" \
+  "$SMART_PUSH" --yes --dir "$T9" --provider agy --model totally-wrong --dry-run >/dev/null 2>"${T9}/stderr-9f.log"; then
+  fail "9f: expected explicit invalid --model in --yes mode to fail"
+fi
+grep -q "gemini-4-carbon-low" "${T9}/stderr-9f.log" || fail "9f: expected available models listed on stderr"
+
+# 9g: Non-model hard error exits non-zero immediately without calling agy models
+if AGY_HARD_ERROR="error: connection refused" AGY_MODELS_LOG="${T9}/models-9g.log" SMART_PUSH_CONFIG_DIR="${T9}/cfg-9g" PATH="$AGY_BIN" \
+  "$SMART_PUSH" --yes --dir "$T9" --provider agy --model gemini-4-carbon-low --dry-run >/dev/null 2>&1; then
+  fail "9g: expected hard error to fail"
+fi
+[[ ! -f "${T9}/models-9g.log" ]] || fail "9g: expected agy models NOT to be called on hard error"
+pass "Handles agy model/effort errors, interactive selection, persistence, and --yes fallback"
+
 echo "All tests passed."
