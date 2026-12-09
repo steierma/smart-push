@@ -537,4 +537,58 @@ fi
 EOF
 pass "Hardened parse_provider_json() handles multiline/quotes/shell-chars safely and rejects invalid JSON"
 
+# Test 11: macOS Bash 3.2 compatibility guards & regression checks
+python3 - "$SMART_PUSH" <<'PY' || fail "11: Bash 4+ construct detected in smart-push.sh"
+import pathlib, re, sys
+
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+in_py = False
+patterns = [
+    ("mapfile/readarray", re.compile(r"\b(mapfile|readarray)\b")),
+    ("case-mod expansion", re.compile(r"\$\{[^}]*(,,|\^\^)[^}]*\}")),
+    ("assoc/nameref", re.compile(r"\b(declare|local|typeset)\s+-[a-zA-Z]*[An]")),
+    ("bash4 redirects", re.compile(r"\|&|&>>")),
+]
+for idx, line in enumerate(lines, 1):
+    if "<<'PY'" in line:
+        in_py = True
+        continue
+    if in_py:
+        if line == "PY":
+            in_py = False
+        continue
+    for label, pat in patterns:
+        assert not pat.search(line), f"Line {idx} uses Bash 4+ {label}: {line}"
+PY
+
+AGY_ERR_FNS="${TMP_BASE}/agy_err_fns.sh"
+python3 - "$SMART_PUSH" "$AGY_ERR_FNS" <<'PY'
+import pathlib, re, sys
+
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m1 = re.search(r"(?ms)^is_agy_model_error\(\)\s*\{\n.*?\n\}", src)
+m2 = re.search(r"(?ms)^is_agy_effort_error\(\)\s*\{\n.*?\n\}", src)
+assert m1 and m2, "Could not locate agy error helper functions"
+pathlib.Path(sys.argv[2]).write_text(m1.group(0) + "\n\n" + m2.group(0) + "\n", encoding="utf-8")
+PY
+
+bash - "$AGY_ERR_FNS" <<'EOF' || fail "11: case-insensitive agy error matching failed"
+set -euo pipefail
+source "$1"
+
+is_agy_model_error "INVALID MODEL SELECTION"
+is_agy_model_error "Model Foo is NOT FOUND"
+! is_agy_model_error "connection refused"
+
+is_agy_effort_error "--EFFORT IS NOT SUPPORTED"
+is_agy_effort_error "Invalid Effort value"
+! is_agy_effort_error "connection refused"
+
+! shopt -q nocasematch
+EOF
+
+CLEAN_SUB_OUT="$("$SMART_PUSH" --all-subrepos --dir "$T5")"
+[[ "$CLEAN_SUB_OUT" == *"Nothing to commit across child repositories."* ]] || fail "11: expected clean --all-subrepos message, got: $CLEAN_SUB_OUT"
+pass "Ensures macOS Bash 3.2 compatibility (no mapfile/case-mod, safe empty arrays, nocasematch)"
+
 echo "All tests passed."

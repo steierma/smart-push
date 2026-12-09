@@ -110,33 +110,52 @@ find_dirty_subrepos() {
   done
 }
 
+load_dirty_subrepos() {
+  DIRTY_SUBS=()
+  local sub=""
+  while IFS= read -r sub; do
+    [[ -n "$sub" ]] && DIRTY_SUBS+=("$sub")
+  done < <(find_dirty_subrepos)
+}
+
 run_subrepos() {
-  local subrepos=("$@")
-  if [[ "${#subrepos[@]}" -eq 0 ]]; then
+  if [[ "$#" -eq 0 ]]; then
     echo "[smart-push] Nothing to commit across child repositories."
     exit 0
   fi
   local sub
-  for sub in "${subrepos[@]}"; do
+  for sub in "$@"; do
     echo "[smart-push] === Sub-repository: ${sub} ==="
-    "$SELF_SCRIPT" "${ORIG_ARGS[@]}" --dir "$sub"
+    if [[ "${#ORIG_ARGS[@]}" -gt 0 ]]; then
+      "$SELF_SCRIPT" "${ORIG_ARGS[@]}" --dir "$sub"
+    else
+      "$SELF_SCRIPT" --dir "$sub"
+    fi
   done
   exit 0
 }
 
 if [[ "$ALL_SUBREPOS" -eq 1 ]]; then
-  mapfile -t DIRTY_SUBS < <(find_dirty_subrepos)
-  run_subrepos "${DIRTY_SUBS[@]}"
+  load_dirty_subrepos
+  if [[ "${#DIRTY_SUBS[@]}" -gt 0 ]]; then
+    run_subrepos "${DIRTY_SUBS[@]}"
+  else
+    run_subrepos
+  fi
 fi
 
 if ! GIT_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-  mapfile -t DIRTY_SUBS < <(find_dirty_subrepos)
+  load_dirty_subrepos
   if [[ "${#DIRTY_SUBS[@]}" -gt 0 ]]; then
     if [[ "$AUTO_CONFIRM" -eq 0 && "${#DIRTY_SUBS[@]}" -eq 1 ]]; then
       printf "[smart-push] Current folder is not a Git repo, but '%s' has changes. Run there? [Y/n] " "${DIRTY_SUBS[0]}"
       read -r SUB_REPLY
       if [[ "${SUB_REPLY:-Y}" =~ ^[Yy]$|^$ ]]; then
-        exec "$SELF_SCRIPT" "${ORIG_ARGS[@]}" --dir "${DIRTY_SUBS[0]}"
+        if [[ "${#ORIG_ARGS[@]}" -gt 0 ]]; then
+          exec "$SELF_SCRIPT" "${ORIG_ARGS[@]}" --dir "${DIRTY_SUBS[0]}"
+        else
+          exec "$SELF_SCRIPT" --dir "${DIRTY_SUBS[0]}"
+        fi
       fi
     fi
     echo "[smart-push] Not a Git repository ($PWD), but dirty sub-repositories were found: ${DIRTY_SUBS[*]}" >&2
@@ -165,7 +184,11 @@ if git diff --cached --quiet; then
         NESTED_EXCLUDES+=(":(exclude)${sub%/}")
       fi
     done
-    git add -A -- . "${NESTED_EXCLUDES[@]}"
+    if [[ "${#NESTED_EXCLUDES[@]}" -gt 0 ]]; then
+      git add -A -- . "${NESTED_EXCLUDES[@]}"
+    else
+      git add -A -- .
+    fi
     STAGED_MODE="auto-staged-all"
   fi
 fi
@@ -181,13 +204,17 @@ if git diff --cached --quiet; then
     fi
   fi
   # If root repo is clean, check whether nested sub-repositories have uncommitted changes
-  mapfile -t DIRTY_SUBS < <(find_dirty_subrepos)
+  load_dirty_subrepos
   if [[ "${#DIRTY_SUBS[@]}" -gt 0 ]]; then
     if [[ "$AUTO_CONFIRM" -eq 0 && "${#DIRTY_SUBS[@]}" -eq 1 ]]; then
       printf "[smart-push] Root repo is clean, but sub-repository '%s' has changes. Run there? [Y/n] " "${DIRTY_SUBS[0]}"
       read -r SUB_REPLY
       if [[ "${SUB_REPLY:-Y}" =~ ^[Yy]$|^$ ]]; then
-        exec "$SELF_SCRIPT" "${ORIG_ARGS[@]}" --dir "${DIRTY_SUBS[0]}"
+        if [[ "${#ORIG_ARGS[@]}" -gt 0 ]]; then
+          exec "$SELF_SCRIPT" "${ORIG_ARGS[@]}" --dir "${DIRTY_SUBS[0]}"
+        else
+          exec "$SELF_SCRIPT" --dir "${DIRTY_SUBS[0]}"
+        fi
       fi
     fi
     echo "[smart-push] Root repository is clean, but dirty sub-repositories were found: ${DIRTY_SUBS[*]}" >&2
@@ -470,20 +497,24 @@ agy_model_has_effort_suffix() {
 }
 
 is_agy_model_error() {
-  local msg_lc="${1,,}"
-  [[ "$msg_lc" == *"invalid model selection"* \
-    || "$msg_lc" == *"not recognized as a known model"* \
-    || "$msg_lc" == *"unknown model"* \
-    || "$msg_lc" == *"unsupported model"* \
-    || "$msg_lc" == *"--effort is not supported"* \
-    || "$msg_lc" =~ model[[:space:]]+.*[[:space:]]+(not[[:space:]]+found|unavailable) ]]
+  (
+    shopt -s nocasematch
+    [[ "$1" == *"invalid model selection"* \
+      || "$1" == *"not recognized as a known model"* \
+      || "$1" == *"unknown model"* \
+      || "$1" == *"unsupported model"* \
+      || "$1" == *"--effort is not supported"* \
+      || "$1" =~ model[[:space:]]+.*[[:space:]]+(not[[:space:]]+found|unavailable) ]]
+  )
 }
 
 is_agy_effort_error() {
-  local msg_lc="${1,,}"
-  [[ "$msg_lc" == *"--effort is not supported"* \
-    || "$msg_lc" == *"invalid effort"* \
-    || "$msg_lc" == *"unsupported effort"* ]]
+  (
+    shopt -s nocasematch
+    [[ "$1" == *"--effort is not supported"* \
+      || "$1" == *"invalid effort"* \
+      || "$1" == *"unsupported effort"* ]]
+  )
 }
 
 fetch_agy_models() {
@@ -561,8 +592,10 @@ run_agy_once() {
   local full_prompt="$2"
   local use_effort="$3"
 
+  local tmp_dir="${TMPDIR:-/tmp}"
+  tmp_dir="${tmp_dir%/}"
   local err_file
-  err_file="$(mktemp)"
+  err_file="$(mktemp "${tmp_dir}/smart-push.XXXXXX")"
   local args=(-p "$full_prompt" --model "$model")
   if [[ "$use_effort" -eq 1 ]]; then
     args+=(--effort low)
