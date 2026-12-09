@@ -585,9 +585,9 @@ run_agy_once() {
   AGY_LAST_ERR=""
   AGY_LAST_PARSED=""
 
-  local eval_out
-  eval_out="$(python3 - "$stdout_out" "$stderr_out" "$model" "$rc" <<'PY'
-import json, shlex, sys
+  local parsed_out=""
+  if ! parsed_out="$(python3 - "$stdout_out" "$stderr_out" "$model" "$rc" <<'PY'
+import json, sys
 
 stdout_out, stderr_out, model, rc_str = sys.argv[1:5]
 rc = int(rc_str)
@@ -629,13 +629,37 @@ if ok:
         "output_tokens": usage.get("output_tokens", 0),
     })
 
-print(f"ok={1 if ok else 0}")
-print(f"AGY_LAST_ERR={shlex.quote(combined_err)}")
-print(f"AGY_LAST_PARSED={shlex.quote(parsed)}")
+def escape_field(value):
+    return (
+        value.replace("\x00", "")
+        .replace("\\", "\\\\")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
+
+print(1 if ok else 0)
+print(escape_field(combined_err))
+print(escape_field(parsed))
+print("END")
 PY
-)"
-  local ok=0
-  eval "$eval_out"
+)"; then
+    AGY_LAST_ERR="failed to parse agy CLI output"
+    return 1
+  fi
+
+  local ok=0 esc_err="" esc_parsed="" sentinel=""
+  if ! {
+    IFS= read -r ok &&
+    IFS= read -r esc_err &&
+    IFS= read -r esc_parsed &&
+    IFS= read -r sentinel
+  } <<< "$parsed_out" || [[ "$sentinel" != "END" ]]; then
+    AGY_LAST_ERR="malformed parsed agy CLI output"
+    return 1
+  fi
+
+  printf -v AGY_LAST_ERR '%b' "$esc_err"
+  printf -v AGY_LAST_PARSED '%b' "$esc_parsed"
   [[ "$ok" -eq 1 ]]
 }
 
@@ -684,7 +708,7 @@ ${USER_PAYLOAD}"
         echo "[smart-push] Saved '${model}' as default agy model (${CONFIG_DIR}/agy.model)." >&2
       fi
       USED_PROVIDER="agy"
-      parse_provider_json "$AGY_LAST_PARSED"
+      parse_provider_json "$AGY_LAST_PARSED" || return 1
       return 0
     fi
 
@@ -853,17 +877,93 @@ call_mock_provider() {
 }
 
 parse_provider_json() {
-  local json_payload="$1"
-  eval "$(python3 - "$json_payload" <<'PY'
-import json, shlex, sys
-d = json.loads(sys.argv[1])
-print(f"RAW_MSG={shlex.quote(d.get('msg', ''))}")
-print(f"USED_MODEL={shlex.quote(str(d.get('model', '')))}")
-print(f"INPUT_TOKENS={int(d.get('input_tokens', 0))}")
-print(f"CACHE_READ_TOKENS={int(d.get('cache_read_tokens', 0))}")
-print(f"OUTPUT_TOKENS={int(d.get('output_tokens', 0))}")
+  local json_payload="${1-}"
+  local encoded=""
+  if ! encoded="$(python3 - "$json_payload" <<'PY'
+import json, sys
+
+try:
+    d = json.loads(sys.argv[1])
+except json.JSONDecodeError as exc:
+    print(f"[smart-push] Error: invalid provider JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(d, dict):
+    print("[smart-push] Error: provider JSON must be a JSON object.", file=sys.stderr)
+    sys.exit(1)
+
+def parse_str(key, allow_scalar=False):
+    val = d.get(key, "")
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if allow_scalar and not isinstance(val, bool) and isinstance(val, (int, float)):
+        return str(val)
+    raise ValueError(f"field '{key}' must be a string, got {type(val).__name__}")
+
+def parse_int(key):
+    val = d.get(key, 0)
+    if val is None or val == "":
+        return 0
+    if isinstance(val, bool):
+        raise ValueError(f"field '{key}' must be an integer, got bool")
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"field '{key}' must be an integer, got {val!r}")
+
+def escape_field(value):
+    return (
+        value.replace("\x00", "")
+        .replace("\\", "\\\\")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
+
+try:
+    msg = parse_str("msg")
+    model = parse_str("model", allow_scalar=True)
+    input_tokens = parse_int("input_tokens")
+    cache_read_tokens = parse_int("cache_read_tokens")
+    output_tokens = parse_int("output_tokens")
+except ValueError as exc:
+    print(f"[smart-push] Error: invalid provider JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+print(input_tokens)
+print(cache_read_tokens)
+print(output_tokens)
+print(escape_field(model))
+print(escape_field(msg))
+print("END")
 PY
-)"
+)"; then
+    return 1
+  fi
+
+  local parsed_in="" parsed_cache="" parsed_out="" esc_model="" esc_msg="" sentinel=""
+  if ! {
+    IFS= read -r parsed_in &&
+    IFS= read -r parsed_cache &&
+    IFS= read -r parsed_out &&
+    IFS= read -r esc_model &&
+    IFS= read -r esc_msg &&
+    IFS= read -r sentinel
+  } <<< "$encoded" || [[ "$sentinel" != "END" ]]; then
+    echo "[smart-push] Error: malformed parsed provider response." >&2
+    return 1
+  fi
+
+  local parsed_model="" parsed_msg=""
+  printf -v parsed_model '%b' "$esc_model"
+  printf -v parsed_msg '%b' "$esc_msg"
+
+  RAW_MSG="$parsed_msg"
+  USED_MODEL="$parsed_model"
+  INPUT_TOKENS="$parsed_in"
+  CACHE_READ_TOKENS="$parsed_cache"
+  OUTPUT_TOKENS="$parsed_out"
 }
 
 select_and_generate() {

@@ -443,4 +443,98 @@ fi
 [[ ! -f "${T9}/models-9g.log" ]] || fail "9g: expected agy models NOT to be called on hard error"
 pass "Handles agy model/effort errors, interactive selection, persistence, and --yes fallback"
 
+# Test 10: Hardened parse_provider_json() without eval (synthetic payloads only)
+! grep -Eq '(^|[^[:alnum:]_])eval([^[:alnum:]_]|$)' "$SMART_PUSH" || fail "10: smart-push.sh must not contain eval"
+
+PARSE_FN_FILE="${TMP_BASE}/parse_provider_json.sh"
+python3 - "$SMART_PUSH" "$PARSE_FN_FILE" <<'PY'
+import pathlib, re, sys
+
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"(?ms)^parse_provider_json\(\)\s*\{\n.*?\n\}", src)
+assert m, "Could not locate parse_provider_json() in smart-push.sh"
+pathlib.Path(sys.argv[2]).write_text(m.group(0) + "\n", encoding="utf-8")
+PY
+
+bash - "$PARSE_FN_FILE" "${TMP_BASE}/inject_marker" <<'EOF' || fail "10: synthetic parse_provider_json() tests failed"
+set -euo pipefail
+source "$1"
+INJECT_MARKER="$2"
+
+assert_parsed() {
+  local label="$1"
+  local json_input="$2"
+  local exp_msg="$3"
+  local exp_model="$4"
+  local exp_in="$5"
+  local exp_cache="$6"
+  local exp_out="$7"
+
+  RAW_MSG=""
+  USED_MODEL=""
+  INPUT_TOKENS=-1
+  CACHE_READ_TOKENS=-1
+  OUTPUT_TOKENS=-1
+
+  parse_provider_json "$json_input"
+
+  [[ "$RAW_MSG" == "$exp_msg" ]] || { printf "10 (%s): RAW_MSG mismatch\n  exp: [%q]\n  got: [%q]\n" "$label" "$exp_msg" "$RAW_MSG" >&2; exit 1; }
+  [[ "$USED_MODEL" == "$exp_model" ]] || { printf "10 (%s): USED_MODEL mismatch\n  exp: [%q]\n  got: [%q]\n" "$label" "$exp_model" "$USED_MODEL" >&2; exit 1; }
+  [[ "$INPUT_TOKENS" == "$exp_in" ]] || { echo "10 ($label): INPUT_TOKENS mismatch ($INPUT_TOKENS != $exp_in)" >&2; exit 1; }
+  [[ "$CACHE_READ_TOKENS" == "$exp_cache" ]] || { echo "10 ($label): CACHE_READ_TOKENS mismatch ($CACHE_READ_TOKENS != $exp_cache)" >&2; exit 1; }
+  [[ "$OUTPUT_TOKENS" == "$exp_out" ]] || { echo "10 ($label): OUTPUT_TOKENS mismatch ($OUTPUT_TOKENS != $exp_out)" >&2; exit 1; }
+}
+
+# 10a: Normal single-line message
+assert_parsed "normal" \
+  '{"msg":"feat(auth): add token refresh","model":"gemini-2.5-flash-lite","input_tokens":123,"cache_read_tokens":45,"output_tokens":9}' \
+  "feat(auth): add token refresh" "gemini-2.5-flash-lite" 123 45 9
+
+# 10b: Multiline commit message (including blank line, trailing newline, CRLF, leading/trailing spaces, UTF-8)
+multiline_msg=$'feat(core): support multiline\n\n  indented body line\r\nsecond line with äöüß 🚀\n'
+multiline_json="$(python3 -c 'import json, sys; print(json.dumps({"msg": sys.argv[1], "model": "m-1", "input_tokens": 10, "cache_read_tokens": 0, "output_tokens": 20}))' "$multiline_msg")"
+assert_parsed "multiline" "$multiline_json" "$multiline_msg" "m-1" 10 0 20
+
+# 10c: Empty / omitted / null fields preserve defaults
+assert_parsed "empty-object" '{}' "" "" 0 0 0
+assert_parsed "empty-strings" '{"msg":"","model":"","input_tokens":"","cache_read_tokens":"","output_tokens":""}' "" "" 0 0 0
+assert_parsed "null-fields" '{"msg":null,"model":null,"input_tokens":null,"cache_read_tokens":null,"output_tokens":null}' "" "" 0 0 0
+
+# 10d: Quotes (single, double, mixed, backticks)
+quotes_msg=$'fix(ui): handle '\''single'\'', "double", and `backtick` quotes'
+quotes_json="$(python3 -c 'import json, sys; print(json.dumps({"msg": sys.argv[1], "model": "gpt-\"4o\"", "input_tokens": 1, "cache_read_tokens": 2, "output_tokens": 3}))' "$quotes_msg")"
+assert_parsed "quotes" "$quotes_json" "$quotes_msg" 'gpt-"4o"' 1 2 3
+
+# 10e: Literal shell metacharacters & injection attempts must never execute or expand
+shell_msg="\$(touch \"${INJECT_MARKER}\") \`touch \"${INJECT_MARKER}\"\` \$HOME \${PATH} \$((1+1)) ; | & > < * ? [a-z] -n %s \\n \\r \\t \\\\ \\c \\012 \\x41"
+shell_model="\$(touch \"${INJECT_MARKER}\"); echo \$PATH"
+shell_json="$(python3 -c 'import json, sys; print(json.dumps({"msg": sys.argv[1], "model": sys.argv[2], "input_tokens": 7, "cache_read_tokens": 0, "output_tokens": 4}))' "$shell_msg" "$shell_model")"
+assert_parsed "shell-chars" "$shell_json" "$shell_msg" "$shell_model" 7 0 4
+[[ ! -e "$INJECT_MARKER" ]] || { echo "10e: shell injection occurred!" >&2; exit 1; }
+
+# 10f: Invalid JSON and invalid field types fail clearly & abort before any commit
+for bad_json in '' '{broken' '[]' '"scalar"' '{"msg":["list"]}' '{"input_tokens":"abc"}' '{"input_tokens":true}'; do
+  RAW_MSG="keep-msg"
+  USED_MODEL="keep-model"
+  err_out=""
+  if err_out="$(parse_provider_json "$bad_json" 2>&1)"; then
+    echo "10f: expected failure for invalid JSON: $bad_json" >&2
+    exit 1
+  fi
+  [[ "$err_out" == *"[smart-push] Error:"* ]] || { echo "10f: expected clear error message, got: $err_out" >&2; exit 1; }
+  [[ "$RAW_MSG" == "keep-msg" && "$USED_MODEL" == "keep-model" ]] || { echo "10f: globals mutated on error" >&2; exit 1; }
+done
+
+# Verify set -e aborts immediately before reaching a subsequent commit step
+if (
+  set -euo pipefail
+  parse_provider_json '{invalid' 2>/dev/null
+  echo "SHOULD_NOT_REACH_COMMIT"
+) | grep -q "SHOULD_NOT_REACH_COMMIT"; then
+  echo "10f: set -e did not abort on invalid JSON!" >&2
+  exit 1
+fi
+EOF
+pass "Hardened parse_provider_json() handles multiline/quotes/shell-chars safely and rejects invalid JSON"
+
 echo "All tests passed."
